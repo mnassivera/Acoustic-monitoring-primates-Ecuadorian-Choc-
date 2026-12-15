@@ -3,18 +3,37 @@
 # ════════════════════════════════════════════════════════════════════════════
 #
 # Project: Acoustic monitoring and habitat suitability of endangered primates
-#          in the Ecuadorian Chocó (brown-headed spider monkey and howler monkey)
+#          in the Ecuadorian Chocó
 #
 # ════════════════════════════════════════════════════════════════════════════
 
-# ── Libraries ──────────────────────────────────────────────────────────────────
+# ── Paths (edit these two lines only) ─────────────────────────────────────────
+# data_dir : folder holding MKY_data_reanalyses.xlsx and TMF_TransitionMap_MainClasses_study_area.tif (Fig. 1)
+# out_dir  : folder where tables and figures are written (created if missing)
+data_dir <- '.'
+out_dir  <- file.path(data_dir, 'Outputs')
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ── Libraries (all loaded up front) ───────────────────────────────────────────
 
 library(openxlsx)      # Read/write Excel files
 library(sf)            # Vector spatial data
 library(dplyr)         # Data manipulation
 library(tidyr)         # Data reshaping
+library(tibble)        # tibble(), deframe()
 library(stringr)       # String manipulation
 library(units)         # Unit handling for spatial calculations
+library(mgcv)          # GAMs
+library(MuMIn)         # dredge / model averaging
+library(ggplot2)       # Plots
+library(ggeffects)     # Partial effects
+library(patchwork)     # Figure assembly
+library(blockCV)       # Spatial block cross-validation
+library(pROC)          # AUC
+library(terra)         # Study-area map (raster)
+library(ggspatial)     # OpenStreetMap basemap (Fig. 1)
+library(rnaturalearth)  # Country outlines (Fig. 1 inset)
+library(cowplot)       # Fig. 1 layout
 
 # ════════════════════════════════════════════════════════════════════════════
 # IMPORT AND PROCESS ACOUSTIC OBSERVATIONS
@@ -27,7 +46,7 @@ species_list <- c("Ecuadorian mantled howler monkey", "Brown-headed Spider Monke
 
 # Import filtered acoustic observations (already validated)
 df_observations <- read.xlsx(
-  "C:/Users/nassi/Desktop/Research/Acoustic monitoring reveals different responses of two endangered primates to primary forest degradation in the Ecuadorian Chocó/MKY_Reanalyses/MKY_data_reanalyses.xlsx",
+  file.path(data_dir, "MKY_data_reanalyses.xlsx"),
   sheet = "observations_filtered"
 ) %>%
   filter(is.na(Check) == TRUE) %>%  # Remove manually checked false positives
@@ -82,7 +101,7 @@ cat("\n========== LOADING ENVIRONMENTAL DATA ==========\n\n")
 
 # Import study plots with extracted environmental metrics
 df_plots <- read.xlsx(
-  "C:/Users/nassi/Desktop/Research/Acoustic monitoring reveals different responses of two endangered primates to primary forest degradation in the Ecuadorian Chocó/MKY_Reanalyses/MKY_data_reanalyses.xlsx",
+  file.path(data_dir, "MKY_data_reanalyses.xlsx"),
   sheet = "sites description"
 ) %>%
   filter(!duplicated(Jocotoco_ID) | is.na(Jocotoco_ID)) %>%
@@ -95,7 +114,7 @@ cat(sprintf("✓ Imported %d study plots with environmental metrics\n", nrow(df_
 
 # Import prediction grid
 df_grid <- read.xlsx(
-  "C:/Users/nassi/Desktop/Research/Acoustic monitoring reveals different responses of two endangered primates to primary forest degradation in the Ecuadorian Chocó/MKY_Reanalyses/MKY_data_reanalyses.xlsx",
+  file.path(data_dir, "MKY_data_reanalyses.xlsx"),
   sheet = "grid description"
 )
 
@@ -217,10 +236,11 @@ df_data <- df_data %>%
     Longitude_scaled = scale(Longitude)[, 1]
   )
 
+# Prediction grid is standardised with the mean and sd of the SITES (as the models were fitted)
 df_grid <- df_grid %>%
   mutate(
-    Latitude_scaled = scale(Latitude)[, 1],
-    Longitude_scaled = scale(Longitude)[, 1]
+    Latitude_scaled  = (Latitude  - mean(df_data$Latitude))  / sd(df_data$Latitude),
+    Longitude_scaled = (Longitude - mean(df_data$Longitude)) / sd(df_data$Longitude)
   )
 
 cat("✓ Scaled geographic coordinates for spatial smoothing\n\n")
@@ -421,7 +441,9 @@ df_grid <- df_grid %>%
 cat("✓ Created Forest_total_*m columns (sum of undisturbed + degraded + regrowth)\n\n")
 
 # ════════════════════════════════════════════════════════════════════════════
-# CONVERT EDGE DENSITY AND ROAD DENSITY FROM km/km² TO km/ha
+# CONVERT EDGE DENSITY AND ROAD DENSITY FROM m/m² TO x0.1 km/ha
+# (extraction gives m of edge/road per m² of buffer; m/m² x 100 = units of 0.1 km/ha,
+#  because 1 m/m² = 10 km/ha. Reported as "x0.1 km/ha"; 1 unit = 0.1 km/ha = 10 km/km²)
 # ════════════════════════════════════════════════════════════════════════════
 
 # Convert edge density in df_data_spider_monkey (multiply by 100)
@@ -442,10 +464,10 @@ df_grid <- df_grid %>%
     across(starts_with("Edge_"), ~ . * 100)
   )
 
-cat("✓ Converted edge density from km/km² to km/ha (multiplied by 100)\n\n")
+cat("✓ Converted edge density from m/m² to x0.1 km/ha (multiplied by 100)\n\n")
 
 # ════════════════════════════════════════════════════════════════════════════
-# CONVERT ROAD DENSITY FROM m/m² TO km/ha
+# CONVERT ROAD DENSITY FROM m/m² TO x0.1 km/ha
 # ════════════════════════════════════════════════════════════════════════════
 
 # Convert road density in df_data_spider_monkey (multiply by 100)
@@ -466,7 +488,7 @@ df_grid <- df_grid %>%
     across(starts_with("Road_density_"), ~ . * 100)
   )
 
-cat("✓ Converted road density from m/m² to km/ha (multiplied by 100)\n\n")
+cat("✓ Converted road density from m/m² to x0.1 km/ha (multiplied by 100)\n\n")
 
 # ════════════════════════════════════════════════════════════════════════════
 # SCALE OF EFFECT ANALYSIS - OCCURRENCE ONLY
@@ -559,7 +581,7 @@ cat("✓ Howler monkey Occurrence complete\n")
 # ────────────────────────────────────────────────────────────────────────────
 # EXPORT TO EXCEL
 # ────────────────────────────────────────────────────────────────────────────
-output_file <- "D:/au813514/MKY_Reanalyses/Scale_of_Effect_Analysis.xlsx"
+output_file <- file.path(out_dir, "Scale_of_Effect_Analysis.xlsx")
 
 wb <- createWorkbook()
 
@@ -772,7 +794,7 @@ dredge_spider <- dredge(
 cat("✓ Dredge complete\n")
 cat(sprintf("  Candidate models: %d\n", nrow(dredge_spider)))
 best_spider <- dredge_spider[dredge_spider$delta <= 2, ]
-cat(sprintf("  Best models (ΔAICc ≤ 2): %d\n\n", nrow(best_spider)))
+cat(sprintf("  Best models (ΔAIC ≤ 2): %d\n\n", nrow(best_spider)))
 print(best_spider)
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -807,7 +829,7 @@ print(pval_df)
 # EXPORT TO EXCEL
 # ════════════════════════════════════════════════════════════════════════════
 
-output_file <- "C:/Users/nassi/Desktop/Research/Acoustic monitoring reveals different responses of two endangered primates to primary forest degradation in the Ecuadorian Chocó/MKY_Reanalyses/Spider_Monkey_Model_Selection.xlsx"
+output_file <- file.path(out_dir, "Spider_Monkey_Model_Selection.xlsx")
 
 wb <- createWorkbook()
 
@@ -857,7 +879,7 @@ metadata <- data.frame(
     "s(Latitude_scaled, Longitude_scaled, bs='tp', k=10)",
     "4",
     "|r| > 0.70",
-    "ΔAICc ≤ 2"
+    "ΔAIC ≤ 2"
   )
 )
 
@@ -870,7 +892,7 @@ saveWorkbook(wb, output_file, overwrite = TRUE)
 cat(sprintf("\n✓ Results saved to:\n  %s\n\n", output_file))
 cat("✓ Sheets created:\n")
 cat("  - All_Models (all candidate models)\n")
-cat("  - Best_Models (ΔAICc ≤ 2)\n")
+cat("  - Best_Models (ΔAIC ≤ 2)\n")
 cat("  - Best_Models_Pvalues (p-values and coefficients for each best model)\n")
 if (nrow(high_cor_pairs) > 0) {
   cat("  - Excluded_Pairs (multicollinear pairs)\n")
@@ -909,8 +931,8 @@ print(var_importance)
 # Plot function: average predictions across models containing the variable
 # Variable name → display label + unit conversion
 var_labels <- list(
-  Edge_all_forest_500m    = list(label = "Total forest edge\ndensity (km/ha, 500m)"),
-  Edge_undisturbed_500m   = list(label = "Undisturbed forest edge\ndensity (km/ha, 500m)"),
+  Edge_all_forest_500m    = list(label = "Total forest edge\ndensity (\u00d70.1 km/ha, 500m)"),
+  Edge_undisturbed_500m   = list(label = "Undisturbed forest edge\ndensity (\u00d70.1 km/ha, 500m)"),
   Forest_undisturbed_500m = list(label = "Undisturbed forest\ncover (%, 500m)")
 )
 
@@ -1172,7 +1194,7 @@ dredge_howler <- dredge(
 cat("✓ Dredge complete\n")
 cat(sprintf("  Candidate models: %d\n", nrow(dredge_howler)))
 best_howler <- dredge_howler[dredge_howler$delta <= 2, ]
-cat(sprintf("  Best models (ΔAICc ≤ 2): %d\n\n", nrow(best_howler)))
+cat(sprintf("  Best models (ΔAIC ≤ 2): %d\n\n", nrow(best_howler)))
 print(best_howler)
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1207,7 +1229,7 @@ print(pval_df)
 # EXPORT TO EXCEL
 # ════════════════════════════════════════════════════════════════════════════
 
-output_file <- "C:/Users/nassi/Desktop/Research/Acoustic monitoring reveals different responses of two endangered primates to primary forest degradation in the Ecuadorian Chocó/MKY_Reanalyses/Howler_Monkey_Model_Selection.xlsx"
+output_file <- file.path(out_dir, "Howler_Monkey_Model_Selection.xlsx")
 
 wb <- createWorkbook()
 
@@ -1257,7 +1279,7 @@ metadata <- data.frame(
     "s(Latitude_scaled, Longitude_scaled, bs='tp', k=10)",
     "4",
     "|r| > 0.70",
-    "ΔAICc ≤ 2"
+    "ΔAIC ≤ 2"
   )
 )
 
@@ -1270,7 +1292,7 @@ saveWorkbook(wb, output_file, overwrite = TRUE)
 cat(sprintf("\n✓ Results saved to:\n  %s\n\n", output_file))
 cat("✓ Sheets created:\n")
 cat("  - All_Models (all candidate models)\n")
-cat("  - Best_Models (ΔAICc ≤ 2)\n")
+cat("  - Best_Models (ΔAIC ≤ 2)\n")
 cat("  - Best_Models_Pvalues (p-values and coefficients for each best model)\n")
 if (nrow(high_cor_pairs) > 0) {
   cat("  - Excluded_Pairs (multicollinear pairs)\n")
@@ -1309,7 +1331,7 @@ print(var_importance)
 # Variable name → display label + unit conversion
 var_labels <- list(
   Elevation            = list(label = "Elevation"),
-  Road_density_1000m   = list(label = "Road density\n(km/ha, 1000m)")
+  Road_density_1000m   = list(label = "Road density\n(\u00d70.1 km/ha, 1000m)")
 )
 
 # Generate and print plots
@@ -1392,9 +1414,11 @@ spider_plot <- df_grid %>%
     include.lowest = TRUE,
     labels = interval_labels
   )) %>%
-  ggplot(aes(x = Forest_undisturbed_500m, fill = HSM_cat10)) +
+  # y = after_stat(count): weight each class by its number of cells (share of cells per class)
+  ggplot(aes(x = Forest_undisturbed_500m, y = after_stat(count), fill = HSM_cat10)) +
   geom_density(position = "fill", alpha = 0.9, linewidth = 2) +
-  scale_fill_manual(values = palette_HSM) +
+  # drop = FALSE: keep empty classes so every class keeps its own palette colour
+  scale_fill_manual(values = palette_HSM, drop = FALSE) +
   coord_cartesian(expand = FALSE) + 
   theme_classic() +
   theme(
@@ -1415,11 +1439,12 @@ howler_plot <- df_grid %>%
     include.lowest = TRUE,
     labels = interval_labels
   )) %>%
-  ggplot(aes(x = Forest_undisturbed_500m, fill = HSM_cat10)) +
+  ggplot(aes(x = Forest_undisturbed_500m, y = after_stat(count), fill = HSM_cat10)) +
   geom_density(position = "fill", alpha = 0.9, linewidth = 2) +
   scale_fill_manual(
     values = palette_HSM,
-    name = "Habitat\nsuitability"
+    name = "Habitat\nsuitability",
+    drop = FALSE
   ) +
   coord_cartesian(expand = FALSE) + 
   theme_classic() +
@@ -1438,159 +1463,125 @@ spider_plot + howler_plot +
   plot_layout(ncol = 2, widths = c(1, 1))
 
 # ════════════════════════════════════════════════════════════════════════════
-# MAP STUDY AREA
+# FIG. 1 - STUDY AREA
+#   A: regional map (OpenStreetMap basemap; red box = study area; inset = South America, mainland Ecuador in red)
+#   B: the 178 acoustic sampling locations over the JRC Tropical Moist Forest (TMF) "Transition Map - Main classes"
+# Inputs (in data_dir): TMF_TransitionMap_MainClasses_study_area.tif (JRC TMF v1.2025, tile N10_W80, cropped to the study area).
+#   If missing, it is cropped from the full tile TMF_TransitionMap_MainClasses_N10_W80.tif (optional input), distributed by the JRC
+#   (https://forobs.jrc.ec.europa.eu/TMF/data) and mirrored at https://data.source.coop/epoch/jrc-tmf/v1_2025/N10_W80/TransitionMap_MainClasses.tif
+# Basemap: OpenStreetMap tiles are downloaded once (internet needed) and cached in <out_dir>/osm_tile_cache.
+# Attribution: basemap (c) OpenStreetMap contributors; land-cover data: Source EC JRC (Vancutsem et al. 2021, Sci Adv 7: eabe1603).
+# Output: vector PDF + TIFF (LZW, 300 dpi) in <out_dir>/Figures_high_resolution
 # ════════════════════════════════════════════════════════════════════════════
 
-cat("\n========== LOADING AND MAPPING JRC_TMF DATA ==========\n\n")
+cat("\n========== FIG. 1: STUDY AREA ==========\n\n")
 
-# Load required libraries
-library(tidyverse)
-library(sf)
-library(raster)
-library(terra)
-library(openxlsx)
+tmf_file  <- file.path(data_dir, "TMF_TransitionMap_MainClasses_study_area.tif")
+tmf_full  <- file.path(data_dir, "TMF_TransitionMap_MainClasses_N10_W80.tif")
+fig_dir   <- file.path(out_dir, "Figures_high_resolution")
+cache_dir <- file.path(out_dir, "osm_tile_cache")
+dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
 
-cat("✓ Libraries loaded\n")
-
-# ========== LOAD INPUT DATA ==========
-
-# Load study plots from Excel
-df_plots <- read.xlsx(
-  "C:/Users/nassi/Desktop/Research/Acoustic monitoring reveals different responses of two endangered primates to primary forest degradation in the Ecuadorian Chocó/MKY_Reanalyses/MKY_data_reanalyses.xlsx",
-  sheet = "sites description"
-) %>%
+# Study area (same extent as the panel-B axes)
+sa_x <- c(-79.300, -78.896); sa_y <- c(0.36, 0.74)
+# ---- study sites ------------------------------------------------------------
+df_sites <- read.xlsx(file.path(data_dir, "MKY_data_reanalyses.xlsx"), sheet = "sites description") %>%
   filter(!duplicated(Jocotoco_ID) | is.na(Jocotoco_ID)) %>%
-  filter(!Jocotoco_ID %in% c(
-    "G04_2025", "G22_2025", "G03_2025", "G13_2025",
-    "GW62_2025", "G14_2025", "G05_2025", "G28_2025"
-  ))
+  filter(!Jocotoco_ID %in% c("G04_2025", "G22_2025", "G03_2025", "G13_2025",
+                             "GW62_2025", "G14_2025", "G05_2025", "G28_2025"))
+sf_sites <- st_as_sf(df_sites, coords = c("Longitude", "Latitude"), crs = 4326, remove = FALSE)
+cat(sprintf("Study sites: %d\n", nrow(sf_sites)))
 
-sf_plots <- st_as_sf(
-  df_plots,
-  coords = c("Longitude", "Latitude"),
-  crs = 4326,
-  remove = FALSE
-)
+# ---- JRC TMF Transition Map - Main classes ---------------------------------------
+if (!file.exists(tmf_file)) {
+  stopifnot(file.exists(tmf_full))
+  terra::crop(terra::rast(tmf_full), terra::ext(sa_x[1] - 0.01, sa_x[2] + 0.01, sa_y[1] - 0.01, sa_y[2] + 0.01),
+              filename = tmf_file, datatype = "INT1U", overwrite = TRUE)
+}
+tmf <- terra::crop(terra::rast(tmf_file), terra::ext(sa_x[1], sa_x[2], sa_y[1], sa_y[2]))
+tmf_df <- as.data.frame(tmf, xy = TRUE); names(tmf_df)[3] <- "value"
 
-cat(sprintf("✓ Loaded %d study plots\n", nrow(df_plots)))
-
-# Define study area (Canandé region, Ecuadorian Chocó)
-bbox_coords <- matrix(
-  c(
-    -79.300, 0.36,  # Bottom-left
-    -78.896, 0.36,  # Bottom-right
-    -78.896, 0.74,  # Top-right
-    -79.300, 0.74,  # Top-left
-    -79.300, 0.36   # Close polygon
-  ),
-  ncol = 2,
-  byrow = TRUE
-)
-
-study_area <- st_polygon(list(bbox_coords)) %>%
-  st_sfc(crs = 4326) %>%
-  st_sf()
-
-cat("✓ Study area defined\n")
-
-# ========== LOAD AND CROP JRC_TMF RASTER ==========
-
-# Load JRC_TMF raster
-jrc_path <- "C:/Users/nassi/Downloads/JRC_TMF_TransitionMap_MainClasses_v1_1982_2025_SAM_ID47_N10_W80.tif"
-
-jrc_raster <- terra::rast(jrc_path)
-cat(sprintf("✓ Loaded JRC_TMF raster: %s\n", basename(jrc_path)))
-cat(sprintf("  Dimensions: %d x %d\n", nrow(jrc_raster), ncol(jrc_raster)))
-cat(sprintf("  CRS: %s\n", terra::crs(jrc_raster)))
-
-# Crop to study area
-jrc_cropped <- terra::crop(jrc_raster, terra::vect(study_area))
-cat(sprintf("✓ Cropped to study area\n"))
-
-# ========== CREATE MAP ==========
-
-# Define JRC TMF Main Classes
-jrc_classes <- data.frame(
+# Classes, labels and colours as in the manuscript figure
+tmf_classes <- data.frame(
   value = c(10, 20, 30, 41, 42, 43, 50, 60, 70),
-  label = c(
-    "Undisturbed tropical moist forest",
-    "Degraded tropical moist forest",
-    "Forest regrowth",
-    "Deforested land (tree plantations)",
-    "Deforested land (water)",
-    "Deforested land (other land cover)",
-    "Deforestation/degradation ongoing (2023-2025)",
-    "Permanent and seasonal water",
-    "Other land cover"
-  ),
-  color = c(
-    "#1b7837",  # Dark green - Undisturbed
-    "#91cf60",  # Light green - Degraded
-    "#d9f0d3",  # Very light green - Regrowth
-    "#fc9272",  # Orange - Plantations
-    "#4575b4",  # Blue - Water
-    "#f7f7f7",  # Light gray - Other
-    "#e41a1c",  # Red - Recent disturbance
-    "#a6cee3",  # Light blue - Water
-    "#cccccc"   # Gray - Other land cover
-  )
+  label = c("Undisturbed tropical moist forest", "Degraded tropical moist forest", "Forest regrowth",
+            "Deforested land (tree plantations)", "Deforested land (water)", "Deforested land (other land cover)",
+            "Deforestation/degradation ongoing (2023-2025)", "Permanent and seasonal water", "Other land cover"),
+  color = c("#1b7837", "#91cf60", "#d9f0d3", "#fc9272", "#4575b4", "#f7f7f7", "#e41a1c", "#a6cee3", "#cccccc")
 )
-
-# Convert cropped raster to data frame for plotting with ggplot2
-jrc_df <- as.data.frame(jrc_cropped, xy = TRUE) %>%
-  as_tibble() %>%
-  rename(value = 3) %>%  # Rename the raster value column
-  left_join(jrc_classes, by = "value") %>%
-  mutate(label = ifelse(is.na(label), "No Data", label)) %>%
-  # Convert label to factor with custom order to preserve legend order
-  mutate(label = factor(label, levels = c(
-    "Undisturbed tropical moist forest",
-    "Degraded tropical moist forest",
-    "Forest regrowth",
-    "Deforested land (tree plantations)",
-    "Deforested land (water)",
-    "Deforested land (other land cover)",
-    "Deforestation/degradation ongoing (2023-2025)",
-    "Permanent and seasonal water",
-    "Other land cover",
-    "No Data"
-  )))
-
-# Create the map
-map <- ggplot() +
-  # Plot raster
-  geom_raster(data = jrc_df, aes(x = x, y = y, fill = label)) +
-  
-  # Plot study points
-  geom_sf(data = sf_plots, aes(color = "Study sites"), size = 4, shape = 21, 
-          fill = "white", stroke = 1.5) +
-  
-  # Styling
-  scale_fill_manual(
-    name = "JRC TMF Class",
-    values = setNames(jrc_classes$color, jrc_classes$label),
-    na.value = "#ffffff"
-  ) +
-  scale_color_manual(
-    name = "",
-    values = c("Study sites" = "black")
-  ) +
-  labs(
-    x = "Longitude",
-    y = "Latitude"
-  ) +
+tmf_df$class <- factor(tmf_df$value, levels = tmf_classes$value, labels = tmf_classes$label)
+cat(sprintf("TMF classes present: %d\n", length(unique(tmf_df$value))))
+# ---- Panel B -----------------------------------------------------------------
+pB <- ggplot() +
+  geom_raster(data = tmf_df, aes(x = x, y = y, fill = class)) +
+  geom_sf(data = sf_sites, aes(color = "Study sites"), size = 2.6, shape = 21, fill = "white", stroke = 0.9) +
+  scale_fill_manual(name = "JRC TMF Class",
+                    values = setNames(tmf_classes$color, tmf_classes$label), drop = TRUE) +
+  scale_color_manual(name = NULL, values = c("Study sites" = "black")) +
+  scale_x_continuous(breaks = seq(-79.3, -78.9, 0.1)) +
+  scale_y_continuous(breaks = seq(0.35, 0.75, 0.05)) +
+  coord_sf(xlim = sa_x, ylim = sa_y, expand = FALSE) +
+  labs(x = "Longitude", y = "Latitude") +
+  guides(color = guide_legend(order = 1, override.aes = list(shape = 21, fill = "white", size = 2.8, stroke = 0.9)),
+         fill  = guide_legend(order = 2, ncol = 1, title.position = "top")) +
   theme_bw() +
-  theme(
-    legend.position = "right",
-    legend.text = element_text(size = 20),
-    legend.title = element_text(size = 25),
-    axis.title = element_text(size = 25),
-    axis.text = element_text(size = 20)
-  ) +
-  coord_sf()
+  theme(legend.position = "bottom", legend.box = "vertical", legend.box.just = "left",
+        legend.title = element_text(size = 13), legend.text = element_text(size = 11),
+        legend.key.size = unit(0.5, "cm"), legend.spacing.y = unit(0.1, "cm"),
+        axis.title = element_text(size = 15), axis.text = element_text(size = 12))
 
-# Print map
-print(map)
+# ---- Panel A: OpenStreetMap regional map + inset --------------------------------
+merc <- function(xmin, xmax, ymin, ymax)
+  st_bbox(st_transform(st_as_sfc(st_bbox(c(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax), crs = 4326)), 3857))
+bA   <- merc(-81.6, -75.0, -3.0, 6.2)
+box  <- st_transform(st_as_sfc(st_bbox(c(xmin = sa_x[1], xmax = sa_x[2], ymin = sa_y[1], ymax = sa_y[2]), crs = 4326)), 3857)
+bc   <- st_coordinates(st_centroid(box))
+wA   <- bA["xmax"] - bA["xmin"]; hA <- bA["ymax"] - bA["ymin"]
+sb_L <- 50000 / cos(-2.2 * pi / 180)               # 50 km in Web-Mercator metres at ~2.2 deg S
+sb_x <- bA["xmin"] + 0.06 * wA; sb_y <- bA["ymin"] + 0.045 * hA
+
+pA <- ggplot() +
+  annotation_map_tile(type = "osm", zoom = 8, cachedir = cache_dir, progress = "none") +
+  geom_sf(data = box, fill = NA, colour = "red", linewidth = 1) +
+  annotate("segment", x = bc[1], y = bc[2] + 0.10 * hA, xend = bc[1], yend = bc[2] + 0.035 * hA,
+           colour = "red", linewidth = 0.8, arrow = arrow(length = unit(0.25, "cm"), type = "closed")) +
+  annotate("rect", xmin = sb_x - 0.02 * wA, xmax = sb_x + sb_L + 0.125 * wA, ymin = sb_y - 0.02 * hA, ymax = sb_y + 0.02 * hA,
+           fill = "white", colour = NA) +
+  annotate("segment", x = sb_x, xend = sb_x + sb_L, y = sb_y, yend = sb_y, linewidth = 2.2, lineend = "butt") +
+  annotate("text", x = sb_x + sb_L + 0.02 * wA, y = sb_y, label = "50 km", hjust = 0, fontface = "bold", size = 5.5) +
+  coord_sf(crs = 3857, default_crs = st_crs(3857), xlim = c(bA["xmin"], bA["xmax"]), ylim = c(bA["ymin"], bA["ymax"]),
+           expand = FALSE) +
+  theme_void() + theme(panel.border = element_rect(colour = "black", fill = NA, linewidth = 1.2), plot.margin = margin(0, 0, 0, 0))
+
+sam <- ne_countries(scale = "large", continent = "South America", returnclass = "sf")
+ecu <- sam[sam$admin == "Ecuador", ] %>% st_cast("POLYGON", warn = FALSE)
+ecu <- ecu[as.numeric(st_coordinates(st_centroid(st_geometry(ecu)))[, 1]) > -85, ]   # mainland only (drops the Galapagos)
+pIn <- ggplot() +
+  geom_sf(data = sam, fill = "#aad3df", colour = "black", linewidth = 0.25) +
+  geom_sf(data = ecu, fill = NA, colour = "red", linewidth = 0.7) +
+  annotate("segment", x = -87, y = 8, xend = -81.5, yend = 1.2, colour = "red", linewidth = 0.8,
+           arrow = arrow(length = unit(0.2, "cm"), type = "closed")) +
+  annotation_north_arrow(location = "br", which_north = "true", height = unit(1.1, "cm"), width = unit(0.8, "cm"),
+                         style = north_arrow_orienteering(text_size = 10)) +
+  coord_sf(xlim = c(-91, -33), ylim = c(-57, 14), expand = FALSE) +
+  theme_void() + theme(panel.background = element_rect(fill = "#aad3df", colour = NA),
+                       panel.border = element_rect(colour = "black", fill = NA, linewidth = 1), plot.margin = margin(0, 0, 0, 0))
+
+# ---- Compose (inches): A = map + inset, B = map + legend ---------------------------------
+W <- 16; H <- 9
+A_h <- 8.8; A_w <- A_h * wA / hA                 # panel A keeps its exact map aspect ratio
+A_x <- 1.0;  A_y <- 0.1
+in_w <- 2.7; in_h <- in_w * 71 / (58 * cos(-21.5 * pi / 180))   # inset size = exact panel aspect (xlim 58 deg, ylim 71 deg)
+fig1 <- ggdraw(xlim = c(0, W), ylim = c(0, H)) +
+  draw_plot(pA,  x = A_x, y = A_y, width = A_w, height = A_h) +
+  draw_plot(pIn, x = A_x + 0.12, y = A_y + A_h - in_h - 0.12, width = in_w, height = in_h) +
+  draw_plot(pB,  x = 7.9, y = 0.1, width = 8.0, height = 8.8) +
+  draw_label("A", x = 0.15, y = 8.55, size = 34, fontface = "bold", hjust = 0, vjust = 0.5) +
+  draw_label("B", x = 7.95, y = 8.55, size = 34, fontface = "bold", hjust = 0, vjust = 0.5) +
+  theme(plot.background = element_rect(fill = "white", colour = NA))
+ggsave(file.path(fig_dir, "Fig1_study_area.tif"), fig1, width = 16, height = 9, dpi = 300, bg = "white", compression = "lzw")
+ggsave(file.path(fig_dir, "Fig1_study_area.pdf"), fig1, width = 16, height = 9, device = cairo_pdf, bg = "white")
+cat("Fig. 1 written to ", fig_dir, "\n")
 
 library(blockCV)
 library(sf)
@@ -1752,3 +1743,203 @@ text(0.6, 0.2, sprintf("AUC = %.4f", cv_spider$metrics$AUC), col = "#1b7837", fo
 plot(cv_howler$roc_object, main = "Howler Monkey", col = "#e41a1c", lwd = 3)
 text(0.6, 0.2, sprintf("AUC = %.4f", cv_howler$metrics$AUC), col = "#e41a1c", font = 2)
 par(mfrow = c(1, 1))
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# MODEL-AVERAGED PREDICTION UNCERTAINTY (Fig. S1; Results "Mean CI width")
+# Width of the 95% CI of the AIC-weighted model-averaged prediction per 100-m cell.
+# Logit-scale SEs are combined across the averaged models (ΔAIC ≤ 2) with Akaike weights,
+# including between-model variation (Burnham & Anderson 2002, eq. 4.9), and back-transformed.
+# ════════════════════════════════════════════════════════════════════════════
+
+cat("\n========== PREDICTION UNCERTAINTY (CI WIDTH) ==========\n\n")
+
+ci_width_avg <- function(models, weights, newdata) {
+  pl <- lapply(models, predict, newdata = newdata, type = "link", se.fit = TRUE)
+  mu <- sapply(pl, function(p) as.numeric(p$fit))
+  se <- sapply(pl, function(p) as.numeric(p$se.fit))
+  mu_avg <- as.vector(mu %*% weights)
+  se_avg <- sqrt(as.vector((se^2 + (mu - mu_avg)^2) %*% weights))
+  plogis(mu_avg + 1.96 * se_avg) - plogis(mu_avg - 1.96 * se_avg)
+}
+
+df_grid$CI_width_spider <- ci_width_avg(
+  get.models(dredge_spider, subset = delta <= 2),
+  best_spider$weight / sum(best_spider$weight), df_grid)
+df_grid$CI_width_howler <- ci_width_avg(
+  get.models(dredge_howler, subset = delta <= 2),
+  best_howler$weight / sum(best_howler$weight), df_grid)
+
+cat(sprintf("Mean CI width: spider = %.2f | howler = %.2f\n",
+            mean(df_grid$CI_width_spider), mean(df_grid$CI_width_howler)))
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# EXPORT FIGURES
+# Fig 2, 3: habitat-suitability maps + partial effects (units: x0.1 km/ha)
+# Fig 4   : suitability classes vs undisturbed forest cover (colour-fixed, weighted by cells)
+# Fig S1  : uncertainty maps (greyscale)
+# (Fig 1A, the OpenStreetMap/continental inset, is not produced by code.)
+# ════════════════════════════════════════════════════════════════════════════
+
+cat("\n========== EXPORTING FIGURES ==========\n\n")
+
+# High-resolution figures for the journal: vector PDF (editable) + TIFF (LZW, 300 dpi), one file per figure
+fig_dir <- file.path(out_dir, "Figures_high_resolution")
+dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
+
+
+palette_HSM <- c("#17283B", "#233B57", "#2A5779", "#3880A9", "#5093A3",
+                 "#70A49F", "#8FB7A5", "#ABC9AD", "#D3E1CC", "#EDF1E4")
+
+# ── Fig 2 and Fig 3 ───────────────────────────────────────────────────────────
+
+# Same as plot_partial_effect(), with a font/line scale `s` to fit the composite layout
+plot_partial_effect_s <- function(var, raw_data, models, var_labels, s = 1) {
+  x_label <- if (!is.null(var_labels[[var]]$label)) var_labels[[var]]$label else var
+  pred_list <- lapply(models, function(m) tryCatch(ggpredict(m, terms = paste0(var, " [all]")), error = function(e) NULL))
+  pred_list <- Filter(Negate(is.null), pred_list)
+  pred_avg <- pred_list[[1]]
+  if (length(pred_list) > 1) {
+    pred_avg$predicted <- rowMeans(sapply(pred_list, `[[`, "predicted"))
+    pred_avg$conf.low  <- rowMeans(sapply(pred_list, `[[`, "conf.low"))
+    pred_avg$conf.high <- rowMeans(sapply(pred_list, `[[`, "conf.high"))
+  }
+  ggplot(pred_avg, aes(x = x, y = predicted)) +
+    geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.3, fill = "grey") +
+    geom_line(color = "black", linewidth = 4 * s) +
+    geom_point(data = raw_data, aes(x = .data[[var]], y = Occurrence), alpha = 0.3, size = 7 * s, color = "black") +
+    labs(x = x_label, y = "Species occurrence") +
+    theme_classic() +
+    theme(aspect.ratio = 1, panel.border = element_rect(color = "black", fill = NA, linewidth = 1),
+          axis.title = element_text(size = 35 * s), axis.text = element_text(size = 25 * s))
+}
+
+spider_labels <- list(
+  Edge_all_forest_500m    = list(label = "Total forest edge\ndensity (\u00d70.1 km/ha, 500m)"),
+  Edge_undisturbed_500m   = list(label = "Undisturbed forest edge\ndensity (\u00d70.1 km/ha, 500m)"),
+  Forest_undisturbed_500m = list(label = "Undisturbed forest\ncover (%, 500m)"))
+howler_labels <- list(
+  Elevation          = list(label = "Elevation"),
+  Road_density_1000m = list(label = "Road density\n(\u00d70.1 km/ha, 1000m)"))
+
+models_spider <- get.models(dredge_spider, subset = delta <= 2)
+models_howler <- get.models(dredge_howler, subset = delta <= 2)
+
+make_map <- function(col) {
+  g_sf <- st_as_sf(df_grid, coords = c("Longitude", "Latitude"), crs = 4326)
+  ggplot(g_sf) +
+    geom_sf(aes(color = .data[[col]]), size = 0.65, shape = 15) +
+    scale_color_gradientn(colours = palette_HSM, limits = c(0, 1), name = "Habitat suitability   ") +
+    coord_sf(expand = FALSE) +
+    scale_x_continuous(breaks = seq(floor(min(st_coordinates(g_sf)[, 1])), ceiling(max(st_coordinates(g_sf)[, 1])), by = 0.09)) +
+    guides(color = guide_colorbar(barheight = unit(1.1, "cm"), barwidth = unit(15, "cm"), ticks = TRUE,
+                                  frame.colour = "black", frame.linewidth = 1)) +
+    theme_classic() +
+    theme(panel.border = element_rect(color = "black", fill = NA, linewidth = 2),
+          legend.key = element_rect(colour = "black", linewidth = 1),
+          legend.text = element_text(size = 25), legend.title = element_text(size = 30),
+          axis.title = element_text(size = 30), axis.text = element_text(size = 25), legend.position = "bottom") +
+    labs(x = "Longitude", y = "Latitude")
+}
+
+# Panel tags (A, B, C, D) at canvas positions (npc; y measured from the top)
+tag_positions <- list(
+  spider = list(A = c(0.048, 0.0553846153846154), B = c(0.724, 0.0553846153846154),
+                C = c(0.724, 0.351538461538462),  D = c(0.724, 0.647307692307692)),
+  howler = list(A = c(0.048, 0.0653846153846154), B = c(0.724, 0.0653846153846154),
+                C = c(0.724, 0.368076923076923)))
+draw_tags <- function(tags) {
+  for (nm in names(tags)) grid::grid.text(nm, x = unit(tags[[nm]][1], "npc"), y = unit(1 - tags[[nm]][2], "npc"),
+                                          just = c("left", "top"), gp = grid::gpar(fontsize = 55, fontface = "bold", fontfamily = "sans"))
+}
+# Map and side panels on ONE grid; side panels pushed down so panel B's top aligns with the map's top
+compose_fig <- function(map_plot, panels, file, tags, side_top_pt) {
+  panels <- lapply(panels, function(p) p + theme(plot.margin = margin(t = side_top_pt, r = 5.5, b = 5.5, l = 5.5, unit = "pt")))
+  panels <- c(panels, rep(list(plot_spacer()), 3 - length(panels)))
+  fig <- map_plot + panels[[1]] + panels[[2]] + panels[[3]] +
+    plot_layout(design = "AB\nAC\nAD", widths = c(2.6, 1), heights = c(1, 1, 1))
+  tiff(file.path(fig_dir, paste0(file, ".tif")), width = 17.5, height = 13, units = "in", res = 300, bg = "white", compression = "lzw")
+  print(fig); draw_tags(tags); dev.off()
+  cairo_pdf(file.path(fig_dir, paste0(file, ".pdf")), width = 17.5, height = 13, bg = "white")
+  print(fig); draw_tags(tags); dev.off()
+}
+
+compose_fig(make_map("HSM_spider_occurrence"),
+            lapply(names(spider_labels), function(v) plot_partial_effect_s(v, df_spider, models_spider, spider_labels, s = 0.55)),
+            "Fig2_spider_monkey", tag_positions$spider, side_top_pt = 46.2)
+compose_fig(make_map("HSM_howler_occurrence"),
+            lapply(names(howler_labels), function(v) plot_partial_effect_s(v, df_howler, models_howler, howler_labels, s = 0.55)),
+            "Fig3_howler_monkey", tag_positions$howler, side_top_pt = 55.6)
+
+# ── Fig 4 ─────────────────────────────────────────────────────────────────────
+# (same plotting code as in the SENSITIVITY TO INTACT FOREST COVER section above, plus a legend that
+#  always shows all 10 classes; drop = FALSE keeps every class on its own palette colour)
+
+make_fig4_panel <- function(hsm, tag) {
+  df_grid %>%
+    mutate(HSM_cat10 = cut(.data[[hsm]], breaks = seq(0, 1, length.out = 11),
+                           include.lowest = TRUE, labels = interval_labels)) %>%
+    ggplot(aes(x = Forest_undisturbed_500m, y = after_stat(count), fill = HSM_cat10)) +
+    geom_density(position = "fill", alpha = 0.9, linewidth = 2) +
+    scale_fill_manual(values = palette_HSM, drop = FALSE) +
+    coord_cartesian(expand = FALSE) +
+    theme_classic() +
+    theme(panel.border = element_rect(color = "black", fill = NA, linewidth = 2),
+          legend.position = "none",
+          axis.title = element_text(size = 25), axis.text = element_text(size = 20),
+          plot.tag = element_text(size = 55, face = "bold"),
+          plot.margin = margin(5.5, 22, 5.5, 5.5)) +
+    labs(x = "Undisturbed forest cover (%, 500m)", y = "Proportion", tag = tag)
+}
+leg_plot <- ggplot(data.frame(cat = factor(interval_labels, levels = interval_labels), x = 1, y = 1),
+                   aes(x, y, fill = cat)) +
+  geom_tile(alpha = 0.9, colour = "black", linewidth = 2) +
+  scale_fill_manual(values = palette_HSM, name = "Habitat\nsuitability", drop = FALSE) +
+  guides(fill = guide_legend(override.aes = list(alpha = 0.9, colour = "black", linewidth = 2))) +
+  theme(legend.position = "right",
+        legend.title = element_text(size = 25), legend.text = element_text(size = 20),
+        legend.key.size = unit(1.1, "cm"), legend.background = element_blank(), legend.key = element_blank())
+gt  <- ggplotGrob(leg_plot)
+leg <- gt$grobs[[which(grepl("guide-box", vapply(gt$grobs, function(x) x$name, "")) &
+                         vapply(gt$grobs, function(x) !inherits(x, "zeroGrob"), TRUE))[1]]]
+fig4 <- make_fig4_panel("HSM_spider_occurrence", "A") + make_fig4_panel("HSM_howler_occurrence", "B") +
+  wrap_elements(full = leg) + plot_layout(ncol = 3, widths = c(1, 1, 0.3))
+ggsave(file.path(fig_dir, "Fig4_suitability_vs_forest_cover.tif"), fig4, width = 20, height = 8, dpi = 300, bg = "white", compression = "lzw")
+ggsave(file.path(fig_dir, "Fig4_suitability_vs_forest_cover.pdf"), fig4, width = 20, height = 8, device = cairo_pdf, bg = "white")
+
+# Numbers quoted in Results 3.3
+u <- df_grid$Forest_undisturbed_500m
+cat(sprintf("Spider: %.1f%% of cells with suitability > 0.5 have >= 75%% undisturbed cover (minimum cover = %.1f%%)\n",
+            100 * mean(u[df_grid$HSM_spider_occurrence > 0.5] >= 75), min(u[df_grid$HSM_spider_occurrence > 0.5])))
+cat(sprintf("Howler: %.1f%% of cells with < 25%% undisturbed cover have suitability > 0.5\n",
+            100 * mean(df_grid$HSM_howler_occurrence[u < 25] > 0.5)))
+
+# ── Fig S1: uncertainty (95% CI width), greyscale ─────────────────────────────
+
+make_unc_map <- function(col) {
+  g <- st_as_sf(df_grid, coords = c("Longitude", "Latitude"), crs = 4326, remove = FALSE)
+  ggplot(g) +
+    geom_sf(aes(color = .data[[col]]), size = 0.65, shape = 15) +
+    scale_color_gradientn(colours = c("white", "black"), limits = c(0, 1), name = "Uncertainty (95% CI width)   ") +
+    coord_sf(expand = FALSE) +
+    scale_x_continuous(breaks = seq(floor(min(df_grid$Longitude)), ceiling(max(df_grid$Longitude)), by = 0.09)) +
+    guides(color = guide_colorbar(barheight = unit(1.1, "cm"), barwidth = unit(15, "cm"),
+                                  ticks = TRUE, frame.colour = "black", frame.linewidth = 1)) +
+    theme_classic() +
+    theme(panel.border = element_rect(color = "black", fill = NA, linewidth = 2),
+          legend.key = element_rect(colour = "black", linewidth = 1),
+          legend.text = element_text(size = 25), legend.title = element_text(size = 30),
+          axis.title = element_text(size = 30), axis.text = element_text(size = 25),
+          legend.position = "bottom") +
+    labs(x = "Longitude", y = "Latitude")
+}
+figS1 <- (make_unc_map("CI_width_spider") + plot_spacer() + make_unc_map("CI_width_howler")) +
+  plot_layout(guides = "collect", widths = c(1, 0.12, 1)) + plot_annotation(tag_levels = "A") &
+  theme(legend.position = "bottom", plot.tag = element_text(size = 80, face = "bold"), plot.margin = margin(2, 4, 2, 4))
+ggsave(file.path(fig_dir, "FigS1_uncertainty_maps.tif"), figS1, width = 30, height = 14.5, dpi = 300, bg = "white", compression = "lzw")
+ggsave(file.path(fig_dir, "FigS1_uncertainty_maps.pdf"), figS1, width = 30, height = 14.5, device = cairo_pdf, bg = "white")
+
+# ── Session information (report R and package versions in Methods) ───────────
+writeLines(capture.output(sessionInfo()), file.path(out_dir, "sessionInfo.txt"))
+cat("\n✓ All outputs written to:", normalizePath(out_dir), "\n")
